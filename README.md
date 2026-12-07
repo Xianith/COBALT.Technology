@@ -1,6 +1,6 @@
 # COBALT feedback
 
-Suggestions, bug reports and general feedback for [COBALT Technologies](https://rust.xianith.com): Cobalt Search and the wiki for Rust, plus the Rust+ team bot and its web dashboard.
+Suggestions, bug reports and general feedback for [COBALT Technology](https://cobalt.trchnology): Cobalt Search and the wiki for Rust, plus the Rust+ team bot and its web dashboard.
 
 ## How to send feedback
 
