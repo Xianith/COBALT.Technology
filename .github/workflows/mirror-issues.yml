@@ -1,0 +1,145 @@
+# Copies each issue opened here into the maintainer's tracker, so work can be
+# planned there. Nothing is posted back to this repository.
+#
+# Setup (repository settings, not visible to the public):
+#   - Secret   MIRROR_TOKEN: a fine-grained token with Issues: read and write
+#     on the target repository only.
+#   - Variable MIRROR_REPO:  the target, as owner/name.
+#
+# Run it by hand from the Actions tab to copy any open issues that have no
+# copy yet.
+name: Mirror issues
+
+on:
+  issues:
+    types: [opened, edited, closed, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+# The workflow uses MIRROR_TOKEN only; the built-in token gets no access.
+permissions: {}
+
+concurrency:
+  group: mirror-issues-${{ github.event.issue.number || 'backfill' }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    # Comments on pull requests are not issues.
+    if: ${{ !(github.event_name == 'issue_comment' && github.event.issue.pull_request) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          MIRROR_REPO: ${{ vars.MIRROR_REPO }}
+        with:
+          github-token: ${{ secrets.MIRROR_TOKEN }}
+          script: |
+            // Issue text is untrusted: it is only ever passed as data to the API.
+            const target = (process.env.MIRROR_REPO || '').trim();
+            if (!/^[\w.-]+\/[\w.-]+$/.test(target)) {
+              core.setFailed('Set the MIRROR_REPO variable to owner/name.');
+              return;
+            }
+            const [tOwner, tRepo] = target.split('/');
+            const src = `${context.repo.owner}/${context.repo.repo}`;
+            const MAX = 60000;
+
+            const quote = (text) => {
+              const t = (text || '').trim();
+              return t ? t.split('\n').map((l) => `> ${l}`).join('\n') : '> (no text)';
+            };
+            const clip = (text) =>
+              text.length > MAX ? `${text.slice(0, MAX)}\n\n…(cut, see the public issue)` : text;
+            const tag = (n) => `(public #${n})`;
+
+            // Existing copies, keyed by public number, found by the "(public #N)" title suffix.
+            let mirrors;
+            async function findMirror(n) {
+              if (!mirrors) {
+                mirrors = new Map();
+                const all = await github.paginate(github.rest.issues.listForRepo, {
+                  owner: tOwner, repo: tRepo, state: 'all', per_page: 100,
+                });
+                for (const i of all) {
+                  if (i.pull_request) continue;
+                  const m = i.title.match(/\(public #(\d+)\)\s*$/);
+                  if (m && !mirrors.has(Number(m[1]))) mirrors.set(Number(m[1]), i);
+                }
+              }
+              return mirrors.get(n);
+            }
+
+            async function createMirror(issue) {
+              const m = issue.title.match(/^\s*\[([^\]]+)\]\s*(.*)$/);
+              const kind = m ? m[1] : 'Issue';
+              let short = (m ? m[2] : issue.title).trim() || 'Untitled';
+              if (short.length > 90) short = `${short.slice(0, 89).trimEnd()}…`;
+
+              // Keep the public labels that also exist in the target.
+              const have = new Set(
+                (await github.paginate(github.rest.issues.listLabelsForRepo, {
+                  owner: tOwner, repo: tRepo, per_page: 100,
+                })).map((l) => l.name),
+              );
+              const labels = issue.labels.map((l) => l.name).filter((n) => have.has(n));
+              if (!labels.length && /suggestion|feature/i.test(kind) && have.has('enhancement')) {
+                labels.push('enhancement');
+              }
+
+              const body = clip(
+                `Copied from public issue ${src}#${issue.number} (${kind}).\n\n` +
+                `${quote(issue.body)}\n\n` +
+                `Original: ${issue.html_url}`,
+              );
+              const { data } = await github.rest.issues.create({
+                owner: tOwner, repo: tRepo, title: `${short} ${tag(issue.number)}`, body, labels,
+              });
+              mirrors.set(issue.number, data);
+              core.info(`Public #${issue.number} → ${target}#${data.number}`);
+              return data;
+            }
+
+            async function note(mirror, text) {
+              await github.rest.issues.createComment({
+                owner: tOwner, repo: tRepo, issue_number: mirror.number, body: clip(text),
+              });
+            }
+
+            // Manual run: copy every open issue that has no copy yet.
+            if (context.eventName === 'workflow_dispatch') {
+              const open = await github.paginate(github.rest.issues.listForRepo, {
+                owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
+              });
+              for (const issue of open.filter((i) => !i.pull_request).reverse()) {
+                if (!(await findMirror(issue.number))) await createMirror(issue);
+              }
+              return;
+            }
+
+            const issue = context.payload.issue;
+            const action = context.payload.action;
+            let mirror = await findMirror(issue.number);
+
+            if (!mirror) {
+              // Only copy issues that are open; a copy is made late if an older issue gets activity.
+              if (issue.state !== 'open') return;
+              mirror = await createMirror(issue);
+              if (action === 'opened') return;
+            }
+
+            const link = `[public #${issue.number}](${issue.html_url})`;
+            if (context.eventName === 'issue_comment') {
+              const c = context.payload.comment;
+              await note(mirror, `${c.user.login} commented on ${link} ([link](${c.html_url})):\n\n${quote(c.body)}`);
+            } else if (action === 'edited' && context.payload.changes && context.payload.changes.body) {
+              await note(mirror, `${link} was edited. New text:\n\n${quote(issue.body)}`);
+            } else if (action === 'edited' && context.payload.changes && context.payload.changes.title) {
+              await note(mirror, `${link} was renamed to: ${issue.title}`);
+            } else if (action === 'closed') {
+              await note(mirror, `${link} was closed (${issue.state_reason || 'completed'}).`);
+            } else if (action === 'reopened') {
+              await note(mirror, `${link} was reopened.`);
+            }
